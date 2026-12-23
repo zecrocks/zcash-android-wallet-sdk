@@ -32,6 +32,14 @@ class ScanRangeTest {
     }
 
     @Test
+    fun every_native_priority_is_accepted() {
+        // The values that the native `suggestScanRanges` maps `ScanPriority` to.
+        listOf(0L, 10L, 20L, 30L, 40L, 50L, 55L, 60L).forEach { priority ->
+            assertIs<ScanRange>(ScanRangeFixture.new(priority = priority))
+        }
+    }
+
+    @Test
     fun priority_attribute_not_in_constraints() {
         assertFailsWith(IllegalArgumentException::class) {
             ScanRangeFixture.new(

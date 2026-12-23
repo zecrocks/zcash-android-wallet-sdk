@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::ptr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::utils::OsRng;
 use anyhow::{Context, anyhow};
 use bitflags::bitflags;
 use bytes::Bytes;
@@ -18,7 +19,6 @@ use jni::{
 };
 use nonempty::NonEmpty;
 use prost::Message;
-use rand::rngs::OsRng;
 use secrecy::{ExposeSecret, SecretVec};
 use tor_rtcompat::ToplevelBlockOn;
 use tracing::{debug, error};
@@ -33,26 +33,26 @@ use pczt::{
 use transparent::{
     address::{Script, TransparentAddress},
     bundle::{OutPoint, TxOut},
-    keys::TransparentKeyScope,
 };
 use zcash_address::{
     ToAddress, ZcashAddress,
     unified::{self, Container, Encoding, Item as _},
 };
 use zcash_client_backend::{
-    address::{Address, UnifiedAddress},
+    address::{Address, TransparentReceiver, UnifiedAddress},
     data_api::{
         Account, AccountBalance, AccountBirthday, AccountPurpose, BirthdayError, CoinbaseFilter,
-        InputSource, OutputStatusFilter, SeedRelevance, TransactionDataRequest, TransactionStatus,
-        TransactionStatusFilter, TransparentKeyOrigin, WalletCommitmentTrees, WalletRead,
-        WalletSummary, WalletWrite, Zip32Derivation,
+        InputSource, OutputStatusFilter, SeedRelevance, TransactionDataRequest, TransactionExpiry,
+        TransactionStatus, TransactionStatusFilter, TransparentKeyOrigin, WalletCommitmentTrees,
+        WalletRead, WalletSummary, WalletWrite, Zip32Derivation,
         anchor_retention::AnchorRetentionInterval,
         chain::{CommitmentTreeRoot, ScanSummary, scan_cached_blocks},
         scanning::{ScanPriority, ScanRange},
         wallet::{
-            self, SignerView, create_pczt_from_proposal, create_proposed_transactions,
-            decrypt_and_store_transaction, extract_and_store_transaction_from_pczt,
-            input_selection::{GreedyInputSelector, LockFilter, SpendPolicy},
+            self, SignerView, SpendPurpose, create_pczt_from_proposal,
+            create_proposed_transactions, decrypt_and_store_transaction,
+            extract_and_store_transaction_from_pczt,
+            input_selection::{GreedyInputSelector, LockFilter, LockedInputPolicy, SpendPolicy},
             propose_shielding, propose_transfer, redact_pczt_for_signer,
         },
     },
@@ -60,8 +60,9 @@ use zcash_client_backend::{
     fees::{DustOutputPolicy, SplitPolicy, StandardFeeRule, zip317::MultiOutputChangeStrategy},
     keys::{
         DecodingError, Era, ReceiverRequirement, ReceiverRequirementError, UnifiedAddressRequest,
-        UnifiedFullViewingKey, UnifiedSpendingKey,
+        UnifiedFullViewingKey, UnifiedSpendingKey, transparent::TransparentKeyScope,
     },
+    proposal::MaxTransactionSize,
     proto::{proposal::Proposal, service::TreeState},
     tor::{
         DormantMode,
@@ -92,7 +93,7 @@ use zcash_protocol::{
     consensus::{
         BlockHeight, BranchId, Network,
         Network::{MainNetwork, TestNetwork},
-        NetworkConstants, NetworkType, Parameters,
+        NetworkConstants, NetworkType, Parameters, pow_target_spacing,
     },
     memo::{Memo, MemoBytes},
     value::{ZatBalance, Zatoshis},
@@ -114,6 +115,7 @@ mod migration_plan_cache;
 mod migration_send_max;
 mod tor;
 mod utils;
+#[cfg(feature = "voting")]
 mod voting;
 
 #[cfg(debug_assertions)]
@@ -126,11 +128,14 @@ fn print_debug_state() {
     debug!("Release enabled (congrats, this is NOT a debug build).");
 }
 
-/// The spacing, in blocks, of the durable anchor checkpoints a wallet on a test network retains.
+/// The spacing, in ZIP 318 reference blocks, of the durable anchor checkpoints a wallet on a test
+/// network retains. Like `AnchorRetentionInterval::ZIP_318`, it is scaled by
+/// `zcash_client_backend` to `NU7_POW_TARGET_SPACING_RATIO` times as many blocks from NU7
+/// activation, so it keeps the same duration in time.
 ///
 /// Short enough that a pool migration can be driven end to end in a test session: a migration
-/// transfer may only anchor to a boundary of this grid, so ZIP 318's 144-block spacing would make
-/// each transfer wait hours for a usable anchor. The anonymity-set argument that fixes the grid on
+/// transfer may only anchor to a boundary of this grid, so ZIP 318's 144-reference-block spacing
+/// would make each transfer wait hours for a usable anchor. The anonymity-set argument that fixes the grid on
 /// mainnet — a wallet anchoring off-grid is distinguishable from its peers — does not apply to a
 /// test network.
 const TESTNET_ANCHOR_RETENTION_INTERVAL: NonZeroU32 =
@@ -311,16 +316,25 @@ fn encode_account<'a, P: Parameters>(
     env: &mut JNIEnv<'a>,
     network: &P,
     account: zcash_client_sqlite::wallet::Account,
-) -> jni::errors::Result<JObject<'a>> {
+) -> anyhow::Result<JObject<'a>> {
     let ufvk = match account.ufvk() {
-        Some(ufvk) => env.new_string(ufvk.encode(network))?.into(),
+        Some(ufvk) => env
+            .new_string(
+                ufvk.encode(network)
+                    .map_err(|e| anyhow!("Error encoding account UFVK: {}", e))?,
+            )?
+            .into(),
         None => JObject::null(),
     };
 
     let uivk = match account.ufvk() {
         Some(ufvk) => {
             let uivk = ufvk.to_unified_incoming_viewing_key();
-            env.new_string(uivk.encode(network))?.into()
+            env.new_string(
+                uivk.encode(network)
+                    .map_err(|e| anyhow!("Error encoding account UIVK: {}", e))?,
+            )?
+            .into()
         }
         None => JObject::null(),
     };
@@ -348,7 +362,7 @@ fn encode_account<'a, P: Parameters>(
         None => JValue::Long(-1),
     };
 
-    env.new_object(
+    Ok(env.new_object(
         JNI_ACCOUNT,
         "(Ljava/lang/String;[BJLjava/lang/String;[BLjava/lang/String;Ljava/lang/String;)V",
         &[
@@ -360,7 +374,7 @@ fn encode_account<'a, P: Parameters>(
             (&ufvk).into(),
             (&uivk).into(),
         ],
-    )
+    )?)
 }
 
 /// Fetches the accounts in the given wallet.
@@ -386,11 +400,16 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustBackend_getAccoun
             })
             .collect::<Result<Vec<_>, _>>()?;
 
+        // Encode up front: viewing-key encoding can fail, and `rust_vec_to_java`'s element
+        // mapper can only return JNI errors.
+        let accounts = accounts
+            .into_iter()
+            .map(|account| encode_account(env, &network, account))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+
         Ok(
-            utils::rust_vec_to_java(env, accounts, JNI_ACCOUNT, |env, account| {
-                encode_account(env, &network, account)
-            })?
-            .into_raw(),
+            utils::rust_vec_to_java(env, accounts, JNI_ACCOUNT, |_, account| Ok(account))?
+                .into_raw(),
         )
     });
     unwrap_exc_or(&mut env, res, ptr::null_mut())
@@ -425,7 +444,7 @@ fn encode_usk<'a>(
     account_uuid: AccountUuid,
     usk: UnifiedSpendingKey,
 ) -> jni::errors::Result<JObject<'a>> {
-    let encoded = SecretVec::new(usk.to_bytes(Era::Orchard));
+    let encoded = usk.to_bytes(Era::Orchard);
     let bytes = env.byte_array_from_slice(encoded.expose_secret())?;
     env.new_object(
         "cash/z/ecc/android/sdk/internal/model/JniAccountUsk",
@@ -796,7 +815,10 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustBackend_getSingle
         let mut db_data = wallet_db(env, network, db_data)?;
         let account_uuid = account_id_from_jni(env, account_uuid)?;
 
-        match db_data.reserve_next_n_ephemeral_addresses(account_uuid, 1) {
+        // The address is handed to a third party, so no transaction expiry bounds when it may be
+        // paid: `NEVER` keeps the wallet from ever releasing the reservation for reuse.
+        match db_data.reserve_next_n_ephemeral_addresses(account_uuid, 1, TransactionExpiry::NEVER)
+        {
             Ok(addrs) => {
                 if let Some((addr, meta)) = addrs.first() {
                     match meta.exposure() {
@@ -939,7 +961,7 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustBackend_getTransp
             tracing::info_span!("RustBackend.getTransparentReceiverForUnifiedAddress").entered();
         let (network, ua) = parse_ua(env, ua)?;
 
-        if let Some(taddr) = ua.transparent() {
+        if let Some(taddr) = ua.transparent().and_then(TransparentReceiver::legacy) {
             let taddr = match taddr {
                 TransparentAddress::PublicKeyHash(data) => {
                     ZcashAddress::from_transparent_p2pkh(network, *data)
@@ -1025,6 +1047,9 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustBackend_listTrans
             Ok(receivers) => {
                 let transparent_receivers = receivers
                     .keys()
+                    // This SDK does not derive post-quantum receivers, and its callers expect
+                    // P2PKH or P2SH encodings.
+                    .filter_map(TransparentReceiver::legacy)
                     .map(|taddr| {
                         let taddr = match taddr {
                             TransparentAddress::PublicKeyHash(data) => {
@@ -1194,9 +1219,11 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustBackend_getTotalT
 
         let amount = db_data
             .get_spendable_transparent_outputs(
-                &taddr,
+                &taddr.into(),
                 target,
                 wallet::ConfirmationsPolicy::MIN,
+                // The total includes unconfirmed funds, which only shielding may spend.
+                SpendPurpose::Shielding,
                 CoinbaseFilter::AllTransparentOutputs,
                 // Balance display, not a spend selection — show the true total regardless of any
                 // lock another in-flight proposal might hold, matching pre-locking behavior.
@@ -1807,6 +1834,7 @@ fn encode_scan_range<'a>(
         ScanPriority::OpenAdjacent => 30,
         ScanPriority::FoundNote => 40,
         ScanPriority::ChainTip => 50,
+        ScanPriority::Anchor => 55,
         ScanPriority::Verify => 60,
     };
     env.new_object(
@@ -1907,6 +1935,15 @@ const TRANSACTION_STATUS_FILTER: &str =
     "cash/z/ecc/android/sdk/internal/model/JniTransactionStatusFilter";
 const OUTPUT_STATUS_FILTER: &str = "cash/z/ecc/android/sdk/internal/model/JniOutputStatusFilter";
 
+/// Returns `false` for a request about a post-quantum receiver. This SDK does not derive any, so
+/// the wallet should have no such request, and the platform code could not serve one.
+fn has_legacy_address(request: &TransactionDataRequest) -> bool {
+    match request {
+        TransactionDataRequest::TransactionsInvolvingAddress(txs) => txs.address().is_legacy(),
+        _ => true,
+    }
+}
+
 fn encode_transaction_data_request<'a>(
     env: &mut JNIEnv<'a>,
     net: NetworkType,
@@ -1924,7 +1961,10 @@ fn encode_transaction_data_request<'a>(
             &[(&env.byte_array_from_slice(txid.as_ref())?).into()],
         ),
         TransactionDataRequest::TransactionsInvolvingAddress(txs) => {
-            let address = txs.address();
+            let address = *txs
+                .address()
+                .legacy()
+                .expect("post-quantum requests are filtered out by `has_legacy_address`");
             let block_range_start = txs.block_range_start();
             let block_range_end = txs.block_range_end();
             let request_at = txs.request_at();
@@ -2017,7 +2057,10 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustBackend_transacti
 
         let ranges = db_data
             .transaction_data_requests()
-            .map_err(|e| anyhow!("Error while fetching transaction data requests: {}", e))?;
+            .map_err(|e| anyhow!("Error while fetching transaction data requests: {}", e))?
+            .into_iter()
+            .filter(has_legacy_address)
+            .collect::<Vec<_>>();
 
         let net = network.network_type();
 
@@ -2218,6 +2261,7 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustBackend_proposeTr
             request,
             wallet::ConfirmationsPolicy::default(),
             &SpendPolicy::default(),
+            MaxTransactionSize::default(),
             None,
             None,
         )
@@ -2282,6 +2326,7 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustBackend_proposeTr
             request,
             wallet::ConfirmationsPolicy::default(),
             &SpendPolicy::default(),
+            MaxTransactionSize::default(),
             None,
             None,
         )
@@ -2296,6 +2341,54 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustBackend_proposeTr
         .into_raw())
     });
     unwrap_exc_or(&mut env, res, ptr::null_mut())
+}
+
+/// Returns the value that a shielding transaction may spend from each legacy transparent address
+/// of the account, under the given policy.
+///
+/// The balances that `WalletRead::get_transparent_balances` reports are what a *payment* may
+/// spend, which excludes the unconfirmed outputs that the policy may allow shielding to spend, so
+/// each address is measured with [`SpendPurpose::Shielding`] instead. Post-quantum receivers are
+/// skipped: this SDK does not derive the keys to spend from them.
+fn shieldable_transparent_values<P: Parameters>(
+    db_data: &WalletDb<rusqlite::Connection, P, SystemClock, OsRng>,
+    account_uuid: AccountUuid,
+    confirmations_policy: wallet::ConfirmationsPolicy,
+) -> anyhow::Result<Vec<(TransparentAddress, TransparentKeyOrigin, Zatoshis)>> {
+    let (target_height, _) = db_data
+        .get_target_and_anchor_heights(NonZeroU32::MIN)
+        .map_err(|e| anyhow!("Error while fetching anchor height: {}", e))?
+        .ok_or_else(|| anyhow!("height not available; scan required."))?;
+
+    db_data
+        .get_transparent_balances(account_uuid, target_height, confirmations_policy)
+        .map_err(|e| {
+            anyhow!(
+                "Error while fetching transparent balances for {:?}: {}",
+                account_uuid,
+                e,
+            )
+        })?
+        .into_iter()
+        .filter_map(|(receiver, (origin, _))| receiver.legacy().map(|addr| (*addr, origin)))
+        .map(|(addr, origin)| {
+            let value = db_data
+                .get_spendable_transparent_outputs(
+                    &addr.into(),
+                    target_height,
+                    confirmations_policy,
+                    SpendPurpose::Shielding,
+                    CoinbaseFilter::AllTransparentOutputs,
+                    LockFilter::Policy(&LockedInputPolicy::Exclude),
+                )
+                .map_err(|e| anyhow!("Error while fetching shieldable outputs: {}", e))?
+                .iter()
+                .map(|utxo| utxo.value())
+                .sum::<Option<Zatoshis>>()
+                .ok_or_else(|| anyhow!("Balance overflowed MAX_MONEY"))?;
+            Ok((addr, origin, value))
+        })
+        .collect()
 }
 
 #[unsafe(no_mangle)]
@@ -2330,7 +2423,7 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustBackend_proposeSh
                             // Zashi does not support standalone keys, so we do not request standalone receivers.
                             if db_data
                                 .get_transparent_receivers(account_uuid, true, false)?
-                                .contains_key(&addr)
+                                .contains_key(&addr.into())
                             {
                                 Ok(Some(addr))
                             } else {
@@ -2341,24 +2434,8 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustBackend_proposeSh
                 },
             }?;
 
-        let account_receivers = db_data
-            .get_target_and_anchor_heights(NonZeroU32::MIN)
-            .map_err(|e| anyhow!("Error while fetching anchor height: {}", e))
-            .and_then(|opt| {
-                opt.map(|(target, _)| target) // Include unconfirmed funds.
-                    .ok_or_else(|| anyhow!("height not available; scan required."))
-            })
-            .and_then(|target_height| {
-                db_data
-                    .get_transparent_balances(account_uuid, target_height, confirmations_policy)
-                    .map_err(|e| {
-                        anyhow!(
-                            "Error while fetching transparent balances for {:?}: {}",
-                            account_uuid,
-                            e,
-                        )
-                    })
-            })?;
+        let account_receivers =
+            shieldable_transparent_values(&db_data, account_uuid, confirmations_policy)?;
 
         // If a specific address is specified, or balance only exists for one address, select the
         // value for that address.
@@ -2369,28 +2446,36 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustBackend_proposeSh
         //
         // Finally, if there are only ephemeral addresses, select value for exactly one of those
         // addresses.
-        let from_addrs: Vec<TransparentAddress> = match transparent_receiver {
-            Some(addr) => account_receivers
-                .get(&addr)
-                .and_then(|(_, balance)| {
-                    (balance.spendable_value() >= shielding_threshold).then_some(addr)
-                })
+        let mut candidates = account_receivers
+            .into_iter()
+            .filter(|(_, _, value)| *value >= shielding_threshold);
+        let from_addrs: Vec<TransparentReceiver> = match transparent_receiver {
+            Some(addr) => candidates
+                .find(|(candidate, _, _)| *candidate == addr)
+                .map(|(addr, _, _)| addr.into())
                 .into_iter()
                 .collect(),
             None => {
-                let (ephemeral, non_ephemeral): (Vec<_>, Vec<_>) = account_receivers
-                    .into_iter()
-                    .filter(|(_, (_, balance))| balance.spendable_value() >= shielding_threshold)
-                    .partition(|(_, (origin, _))| matches!(origin, TransparentKeyOrigin::Derived { scope } if *scope == TransparentKeyScope::EPHEMERAL));
+                let (ephemeral, non_ephemeral): (Vec<_>, Vec<_>) =
+                    candidates.partition(|(_, origin, _)| {
+                        matches!(
+                            origin,
+                            TransparentKeyOrigin::Derived { scope }
+                                if *scope == TransparentKeyScope::EPHEMERAL
+                        )
+                    });
 
                 if non_ephemeral.is_empty() {
                     ephemeral
                         .into_iter()
                         .take(1)
-                        .map(|(addr, _)| addr)
+                        .map(|(addr, _, _)| addr.into())
                         .collect()
                 } else {
-                    non_ephemeral.into_iter().map(|(addr, _)| addr).collect()
+                    non_ephemeral
+                        .into_iter()
+                        .map(|(addr, _, _)| addr.into())
+                        .collect()
                 }
             }
         };
@@ -2419,6 +2504,7 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustBackend_proposeSh
             account_uuid,
             confirmations_policy,
             CoinbaseFilter::AllTransparentOutputs,
+            MaxTransactionSize::default(),
             None,
         )
         .map_err(|e| anyhow!("Error while shielding transaction: {}", e))?;
@@ -2464,6 +2550,8 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustBackend_createPro
         let txids = create_proposed_transactions::<_, _, Infallible, _, Infallible, _>(
             &mut db_data,
             &network,
+            &SystemClock,
+            &mut OsRng,
             &prover,
             &prover,
             &wallet::SpendingKeys::from_unified_spending_key(usk),
@@ -2514,6 +2602,8 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustBackend_createPcz
             let pczt = create_pczt_from_proposal::<_, _, Infallible, _, Infallible, _>(
                 &mut db_data,
                 &network,
+                &SystemClock,
+                &mut OsRng,
                 account_id,
                 OvkPolicy::Sender,
                 &proposal,
@@ -2589,7 +2679,7 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustBackend_requiresS
 
         let pczt = parse_pczt(env, pczt)?;
 
-        let prover = Prover::new(pczt);
+        let prover = Prover::new(pczt).map_err(|e| anyhow!("Invalid PCZT: {:?}", e))?;
 
         Ok(if prover.requires_sapling_proofs() {
             JNI_TRUE
@@ -2633,7 +2723,7 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustBackend_addProofs
                 .map(|bundle_version| bundle_version.circuit_version())
         };
 
-        let mut prover = Prover::new(pczt);
+        let mut prover = Prover::new(pczt).map_err(|e| anyhow!("Invalid PCZT: {:?}", e))?;
 
         if prover.requires_orchard_proof() {
             let circuit_version = circuit_version_for(orchard::ValuePool::Orchard).ok_or_else(|| {
@@ -2643,7 +2733,7 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustBackend_addProofs
             // version: building a proving key is expensive, and this entry point runs on
             // every ordinary shielded send, not only on migrations.
             prover = prover
-                .create_orchard_proof(cached_orchard_proving_key(circuit_version))
+                .create_orchard_proof(OsRng, cached_orchard_proving_key(circuit_version))
                 .map_err(|e| anyhow!("Failed to create Orchard proof for PCZT: {:?}", e))?;
         }
         assert!(!prover.requires_orchard_proof());
@@ -2653,7 +2743,7 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustBackend_addProofs
                 anyhow!("PCZT requires an Ironwood proof but its consensus branch does not support Ironwood")
             })?;
             prover = prover
-                .create_ironwood_proof(cached_orchard_proving_key(circuit_version))
+                .create_ironwood_proof(OsRng, cached_orchard_proving_key(circuit_version))
                 .map_err(|e| anyhow!("Failed to create Ironwood proof for PCZT: {:?}", e))?;
         }
         assert!(!prover.requires_ironwood_proof());
@@ -2664,7 +2754,7 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustBackend_addProofs
             let local_prover = LocalTxProver::new(&spend_params, &output_params);
 
             prover = prover
-                .create_sapling_proofs(&local_prover, &local_prover)
+                .create_sapling_proofs(OsRng, &local_prover, &local_prover)
                 .map_err(|e| anyhow!("Failed to create Sapling proofs for PCZT: {:?}", e))?;
         }
         assert!(!prover.requires_sapling_proofs());
@@ -2721,6 +2811,8 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustBackend_extractAn
 
         let txid = extract_and_store_transaction_from_pczt::<_, ()>(
             &mut db_data,
+            &SystemClock,
+            &mut OsRng,
             pczt,
             Some((&spend_vk, &output_vk)),
             Some(&orchard::circuit::VerifyingKey::build(
@@ -2783,7 +2875,7 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustDerivationTool_de
         let usk = UnifiedSpendingKey::from_seed(&network, seed.expose_secret(), account)
             .map_err(|e| anyhow!("error generating unified spending key from seed: {:?}", e))?;
 
-        let encoded = SecretVec::new(usk.to_bytes(Era::Orchard));
+        let encoded = usk.to_bytes(Era::Orchard);
         Ok(utils::rust_bytes_to_java(env, encoded.expose_secret())?.into_raw())
     });
     unwrap_exc_or(&mut env, res, ptr::null_mut())
@@ -2818,7 +2910,11 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustDerivationTool_de
                     .map_err(|e| {
                         anyhow!("error generating unified spending key from seed: {:?}", e)
                     })
-                    .map(|usk| usk.to_unified_full_viewing_key().encode(&network))
+                    .and_then(|usk| {
+                        usk.to_unified_full_viewing_key()
+                            .encode(&network)
+                            .map_err(|e| anyhow!("error encoding unified full viewing key: {}", e))
+                    })
             })
             .collect::<Result<_, _>>()?;
 
@@ -2912,7 +3008,10 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustDerivationTool_de
         let ufvk = usk.to_unified_full_viewing_key();
 
         let output = env
-            .new_string(ufvk.encode(&network))
+            .new_string(
+                ufvk.encode(&network)
+                    .map_err(|e| anyhow!("Error encoding unified full viewing key: {}", e))?,
+            )
             .expect("Couldn't create Java string!");
 
         Ok(output.into_raw())
@@ -3012,7 +3111,7 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustDerivationTool_de
             ],
             // For the external subtree, we derive keys from the UFVK's items.
             Some(ufvk_string) => {
-                let (net, ufvk) =
+                let (net, _revision, ufvk) =
                     unified::Ufvk::decode(&ufvk_string).map_err(|e| anyhow!("{e}"))?;
                 let expected_net = network.network_type();
                 if net != expected_net {
@@ -3390,7 +3489,7 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_model_TorClient_getExchan
         let rate = tor_runtime.runtime().block_on(async {
             tor_runtime
                 .client()
-                .get_latest_zec_to_usd_rate(&exchanges)
+                .get_latest_zec_to_usd_rate(&mut OsRng, &exchanges)
                 .await
         })?;
 
@@ -3600,8 +3699,16 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_model_TorWalletClient_che
         let lwd_conn = unsafe { lwd_conn.as_mut() }
             .ok_or_else(|| anyhow!("A Tor lightwalletd connection is required"))?;
 
-        // one day's worth of blocks.
-        let max_exposure_depth = (24 * 60 * 60) / 75;
+        let cur_height = db_data
+            .chain_height()?
+            .ok_or(SqliteClientError::ChainHeightUnknown)?;
+        // The target spacing of the next block: 75 s before NU7 activation, 25 s from it.
+        let block_spacing_secs = pow_target_spacing(&network, cur_height + 1).as_secs();
+
+        // One day's worth of blocks at the current spacing. Across NU7 activation this
+        // overestimates the depth, which only widens the set of addresses checked.
+        let max_exposure_depth = u32::try_from((24 * 60 * 60) / block_spacing_secs)
+            .expect("a day's worth of blocks fits in a u32");
         let addrs =
             db_data.get_ephemeral_transparent_receivers(account_uuid, max_exposure_depth, true)?;
 
@@ -3615,10 +3722,6 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_model_TorWalletClient_che
                     && matches!(meta.exposure(), Exposure::Exposed { .. })
             })
             .min_by_key(|(_, meta)| meta.next_check_time());
-
-        let cur_height = db_data
-            .chain_height()?
-            .ok_or(SqliteClientError::ChainHeightUnknown)?;
 
         let mut found = None;
         if let Some((addr, meta)) = selected_addr_meta {
@@ -3656,10 +3759,10 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_model_TorWalletClient_che
                 // We will schedule the next check to occur after approximately
                 // log2(blocks_since_exposure) additional blocks.
                 let offset_blocks = blocks_since_exposure.log2();
-                // Convert the offset in blocks to an offset in seconds; this will always fit in a
-                // u32.
-                let offset_seconds = (offset_blocks * 75.0).round() as u32;
-                db_data.schedule_next_check(&addr, offset_seconds)?;
+                // Convert the offset in blocks to an offset in seconds at the current target
+                // spacing; this will always fit in a u32.
+                let offset_seconds = (offset_blocks * block_spacing_secs as f64).round() as u32;
+                db_data.schedule_next_check(&addr.into(), offset_seconds)?;
             }
         }
 
@@ -3809,7 +3912,9 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_model_TorWalletClient_fet
         }?;
 
         let mut found = None;
-        if let Some(meta) = db_data.get_transparent_address_metadata(account_uuid, &address)? {
+        if let Some(meta) =
+            db_data.get_transparent_address_metadata(account_uuid, &address.into())?
+        {
             lwd_conn.with_taddress_utxos(
                 &network,
                 address,
@@ -4021,6 +4126,41 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_RustBackend_proposeOr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression guard: the SDK must ship consensus rules that know NU7 and NU8. Downgrading
+    /// the librustzcash crates below the NU8 release line makes this fail.
+    #[test]
+    fn nu7_and_nu8_consensus_rules_are_active() {
+        use zcash_primitives::transaction::builder::default_tx_expiry_delta;
+        use zcash_protocol::consensus::{BranchId, Network};
+
+        for (network, nu7_height, nu8_height) in [
+            (Network::MainNetwork, 3_543_405u32, 3_685_000u32),
+            (Network::TestNetwork, 4_465_026u32, 4_726_000u32),
+        ] {
+            assert_eq!(
+                BranchId::for_height(&network, BlockHeight::from_u32(nu7_height - 1)),
+                BranchId::Nu6_3
+            );
+            assert_eq!(
+                BranchId::for_height(&network, BlockHeight::from_u32(nu7_height)),
+                BranchId::Nu7
+            );
+            assert_eq!(
+                BranchId::for_height(&network, BlockHeight::from_u32(nu8_height - 1)),
+                BranchId::Nu7
+            );
+            assert_eq!(
+                BranchId::for_height(&network, BlockHeight::from_u32(nu8_height)),
+                BranchId::Nu8
+            );
+        }
+        assert_eq!(u32::from(BranchId::Nu7), 0x7719_0ad9);
+        assert_eq!(default_tx_expiry_delta(BranchId::Nu6_3), 40);
+        assert_eq!(u32::from(BranchId::Nu8), 0x42e1_3092);
+        assert_eq!(default_tx_expiry_delta(BranchId::Nu7), 120);
+        assert_eq!(default_tx_expiry_delta(BranchId::Nu8), 120);
+    }
 
     #[test]
     fn map_import_account_error_tags_checkpoint_parity_failures() {

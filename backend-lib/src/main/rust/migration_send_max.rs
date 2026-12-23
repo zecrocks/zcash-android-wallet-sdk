@@ -11,8 +11,8 @@
 //! than an ordinary transfer: the caller cannot compute the right amount
 //! themselves, because the fee depends on which inputs the selector picks.
 
+use crate::utils::OsRng;
 use anyhow::anyhow;
-use rand::rngs::OsRng;
 use zcash_address::{ToAddress, ZcashAddress, unified, unified::Encoding as _};
 use zcash_client_backend::{
     data_api::{
@@ -22,7 +22,7 @@ use zcash_client_backend::{
         },
     },
     fees::StandardFeeRule,
-    proposal::Proposal,
+    proposal::{MaxTransactionSize, Proposal},
 };
 use zcash_client_sqlite::{AccountUuid, WalletDb, util::SystemClock};
 use zcash_protocol::{
@@ -99,9 +99,12 @@ pub(crate) fn propose_orchard_to_ironwood(
     let receiver = orchard_fvk.address_at(0u32, orchard::keys::Scope::Internal);
     let recipient = ZcashAddress::from_unified(
         network.network_type(),
-        unified::Address::try_from_items(vec![unified::Receiver::Orchard(
-            receiver.to_raw_address_bytes(),
-        )])
+        unified::Address::try_from_items(
+            unified::Revision::R0,
+            vec![unified::Uitem::Data(unified::Receiver::Orchard(
+                receiver.to_raw_address_bytes(),
+            ))],
+        )
         .map_err(|e| anyhow!("Unable to construct the migration recipient: {}", e))?,
     );
 
@@ -146,6 +149,7 @@ pub(crate) fn propose_orchard_to_ironwood(
         mode,
         confirmations_policy,
         &locked_input_policy,
+        MaxTransactionSize::default(),
         lock_inputs,
     )
     .map_err(|e| anyhow!("Error creating the migration proposal: {}", e))

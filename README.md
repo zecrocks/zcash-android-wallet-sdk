@@ -1,19 +1,19 @@
-[![license](https://img.shields.io/github/license/zcash/zcash-android-wallet-sdk.svg?maxAge=2592000&style=plastic)](https://github.com/zcash/zcash-android-wallet-sdk/blob/master/LICENSE)
-![Maven Central](https://img.shields.io/maven-central/v/cash.z.ecc.android/zcash-android-sdk?color=success&style=plastic)
+[![license](https://img.shields.io/github/license/zecrocks/zcash-android-wallet-sdk.svg?maxAge=2592000&style=plastic)](https://github.com/zecrocks/zcash-android-wallet-sdk/blob/main/LICENSE)
+![Maven Central](https://img.shields.io/maven-central/v/rocks.zec.android/zcash-android-sdk?color=success&style=plastic)
 
-This is a beta build and is currently under active development. Please be advised of the following:
+# Maintained by Zec.rocks
+This is the continuation of the MIT-licensed Zcash Android Wallet SDK, maintained by
+[Zec.rocks](https://zec.rocks) after Zcash Open Development Lab (formerly the Electric Coin Company)
+[ended support](https://forum.zcashcommunity.com/t/zcash-android-and-swift-sdks-end-of-support-and-next-steps/58441)
+following the 4.0.x releases.
 
-- This code currently is not audited by an external security auditor, use it at your own risk
-- The code **has not been subjected to thorough review** by engineers at the Electric Coin Company
-- We **are actively changing** the codebase and adding features where/when needed
-
-🔒 Security Warnings
-
-- The Zcash Android Wallet SDK is experimental and a work in progress. Use it at your own risk.
-- Developers using this SDK must familiarize themselves with the current [threat
-  model](https://zcash.readthedocs.io/en/latest/rtd_pages/wallet_threat_model.html), especially the known weaknesses described there.
-
----
+* Version 5.0.0 adds support for [NU7](https://zips.z.cash/zip-0259) and
+  [NU8](https://zips.z.cash/zip-0280). Earlier versions cannot create valid transactions on the
+  current network.
+* Releases are published to Maven Central under the group `rocks.zec.android` (previously
+  `cash.z.ecc.android`). Kotlin package names are unchanged. See [MIGRATIONS.md](MIGRATIONS.md).
+* The SDK remains under the [MIT License](LICENSE). This repository does not incorporate code
+  from AGPL-licensed successor projects.
 
 # Zcash Android SDK
 This lightweight SDK connects Android to Zcash, allowing third-party Android apps to send and receive shielded transactions easily, securely and privately.
