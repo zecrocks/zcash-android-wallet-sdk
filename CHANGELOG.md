@@ -6,6 +6,8 @@ and this library adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.0.0] - 2026-12-23
+
 ### Added
 - NU7 and NU8 support. The native library is built against the NU8 librustzcash release line
   (`zcash_protocol` 0.12, `zcash_client_backend` 0.26, `zcash_client_sqlite` 0.24, `orchard`

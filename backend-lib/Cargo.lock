@@ -7612,7 +7612,7 @@ dependencies = [
 
 [[package]]
 name = "zcash-android-wallet-sdk"
-version = "4.0.1"
+version = "5.0.0"
 dependencies = [
  "anyhow",
  "bip0039",
