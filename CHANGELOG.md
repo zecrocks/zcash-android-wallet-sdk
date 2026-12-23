@@ -65,6 +65,7 @@ and this library adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Unified addresses and viewing keys that ZIP 316 Revision 0 cannot represent (for example a
   transparent-only UFVK) are encoded at Revision 2, so account UFVK/UIVK strings returned by
   the SDK can carry Revision 2 prefixes.
+- Updated checkpoints for mainnet and testnet.
 
 ### Fixed
 - `Synchronizer.validateConsensusBranch()` reported both branches as unknown on any chain past
