@@ -7,11 +7,13 @@ and this library adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- NU7 support. The native library is built against the NU7 librustzcash release line
-  (`zcash_protocol` 0.11, `zcash_client_backend` 0.25, `zcash_client_sqlite` 0.23, `orchard`
-  0.16), which knows the NU7 consensus branch ID `0x77190AD9` and its activation heights
-  (mainnet 3543405, testnet 4465026). Wallets must be on this release before NU7 activates to
-  keep creating valid transactions. The send, shield and PCZT APIs are unchanged.
+- NU7 and NU8 support. The native library is built against the NU8 librustzcash release line
+  (`zcash_protocol` 0.12, `zcash_client_backend` 0.26, `zcash_client_sqlite` 0.24, `orchard`
+  0.17), which knows the NU7 consensus branch ID `0x77190AD9` (mainnet height 3543405, testnet
+  4465026) and the NU8 consensus branch ID `0x42E13092` (mainnet height 3685000, testnet
+  4726000). Wallets must be on this release to create valid transactions. The send, shield and
+  PCZT APIs are unchanged. Post-quantum transparent addresses (ZIP 273) are not supported yet:
+  the SDK neither derives them nor spends from them.
 - `ZcashNetwork.nu7ActivationHeight` (`null` for a network id the SDK does not recognize) and
   `ZcashNetwork.isNu7ActiveAt(height)`.
 - `ZcashSdk.blockIntervalMillis(network, height)`, with `ZcashSdk.PRE_NU7_BLOCK_INTERVAL_MILLIS`
@@ -21,7 +23,7 @@ and this library adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ZcashSdk.PRE_NU7_DEFAULT_TX_EXPIRY_DELTA` (40) and `ZcashSdk.POST_NU7_DEFAULT_TX_EXPIRY_DELTA`
   (120): the number of blocks after its target height at which a transaction the SDK creates
   expires.
-- `ConsensusBranchId` gains `NU5`, `NU6`, `NU6_1`, `NU6_2`, `NU6_3` and `NU7`. An exhaustive
+- `ConsensusBranchId` gains `NU5`, `NU6`, `NU6_1`, `NU6_2`, `NU6_3`, `NU7` and `NU8`. An exhaustive
   `when` over `ConsensusBranchId` stops compiling until these cases are handled.
 
 ### Changed
@@ -33,7 +35,7 @@ and this library adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `includeGroup` filters. Kotlin package names (`cash.z.ecc.android.sdk`, ...) are unchanged, so
   no import changes are needed.
 - **Shielded voting removed (temporarily).** `zcash_voting` has no release compatible with the
-  NU7 librustzcash line, so the voting API is removed from this release: `VotingSdk` and its
+  NU8 librustzcash line, so the voting API is removed from this release: `VotingSdk` and its
   `cash.z.ecc.android.sdk.model.voting` models, `VotingRustBackend` and its `Jni*` voting
   models and constants, and `Synchronizer.getWalletDbPathForVoting()`. Code using any of these
   stops compiling; remove or hide voting features before adopting this release. Voting is
@@ -49,6 +51,14 @@ and this library adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from a fixed block count should be updated. The wallet likewise assumes a 120-block expiry
   for a transaction whose expiry height it does not know, so such a transaction stays pending
   for more blocks after NU7.
+- From NU8 activation, consensus forbids adding value to the Sapling pool (ZIP 219). Paying a
+  recipient that can only receive in Sapling works only when the wallet's own Sapling notes cover
+  the payment; otherwise creating the transaction fails, even though proposing it succeeded. Tell
+  users that such a payment may not be possible, and ask the recipient for a current unified
+  address. Spending existing Sapling funds is unaffected.
+- Fees follow ZIP 2009: a transaction whose target height is at or after 3590000 on mainnet or
+  4465026 on testnet pays 1000 zatoshi per logical action, with a minimum of 2000, instead of 5000
+  with a minimum of 10000. Read the fee from the proposal instead of assuming the old minimum.
 - Proposing or creating a payment to a ZIP 316 Revision 2 unified address that has expired,
   or whose expiry the transaction's expiry height would exceed, now fails instead of building
   the transaction.
@@ -59,7 +69,7 @@ and this library adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - `Synchronizer.validateConsensusBranch()` reported both branches as unknown on any chain past
   Canopy, because `ConsensusBranchId` had no entry for NU5 or later. It now resolves NU5 through
-  NU7, so the returned `ConsensusMatchType` can detect a real mismatch.
+  NU8, so the returned `ConsensusMatchType` can detect a real mismatch.
 - After NU7 activation, `OrchardMigrationSdk.estimatedChainTip()` and
   `estimatedSecondsPerBlock()` use the 25-second NU7 block target: the tip extrapolation
   switches spacing when it crosses activation, the measured rate is not skewed by pre-NU7

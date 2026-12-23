@@ -7,8 +7,9 @@ This is the continuation of the MIT-licensed Zcash Android Wallet SDK, maintaine
 [ended support](https://forum.zcashcommunity.com/t/zcash-android-and-swift-sdks-end-of-support-and-next-steps/58441)
 following the 4.0.x releases.
 
-* Version 5.0.0 adds support for [NU7](https://zips.z.cash/zip-0259). Earlier versions cannot
-  create valid transactions after NU7 activates.
+* Version 5.0.0 adds support for [NU7](https://zips.z.cash/zip-0259) and
+  [NU8](https://zips.z.cash/zip-0280). Earlier versions cannot create valid transactions on the
+  current network.
 * Releases are published to Maven Central under the group `rocks.zec.android` (previously
   `cash.z.ecc.android`). Kotlin package names are unchanged. See [MIGRATIONS.md](MIGRATIONS.md).
 * The SDK remains under the [MIT License](LICENSE). This repository does not incorporate code

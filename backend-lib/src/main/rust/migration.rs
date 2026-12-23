@@ -51,7 +51,7 @@ use zcash_client_backend::data_api::{InputSource, OutputLockStore, WalletRead};
 use zcash_client_backend::wallet::{LockOwner, OutputRef};
 use zcash_client_sqlite::AccountUuid;
 use zcash_client_sqlite::util::SystemClock;
-use zcash_primitives::transaction::fees::{FeeRule, zip317::MARGINAL_FEE};
+use zcash_primitives::transaction::fees::{FeeRule, zip317::marginal_fee};
 use zcash_protocol::consensus::{
     BlockHeight, Network, NetworkConstants, Parameters, target_time_between,
 };
@@ -65,6 +65,7 @@ use zcash_pool_migration::{
         MigrationTransferId, MigrationTxKind, MigrationTxState, PoolMigrationRead,
         PoolMigrationWrite, ProveError, RunSizing,
     },
+    pools::crossing::OrchardToIronwood,
     preparation::{PrepInput, PreparationPlan, default_portfolio},
     satisfiability::{
         AdvanceConfig, DuenessTargets, ReorgSettleDepth, ReplanThreshold, advance_migration,
@@ -110,16 +111,17 @@ const JNI_KEYSTONE_BATCH_SIGNED_PCZTS: &str =
 
 /// The zatoshi value below which a leftover post-migration Orchard balance is treated as dust
 /// rather than a residual worth migrating in its own (non-round-number, more identifiable)
-/// transfer. Defined as `2 * MARGINAL_FEE` per Kris Nuttycombe's migratable-total algorithm (team
-/// Slack, 2026-08): currently 10,000 zatoshi (0.0001 ZEC), but this now tracks `MARGINAL_FEE`
-/// rather than being a bare literal, so it moves automatically if ZIP-317's marginal fee ever
-/// changes. Not derived from wallet or account state, so it needs no database access to read.
+/// transfer: twice the ZIP 317 marginal fee, per Kris Nuttycombe's migratable-total algorithm
+/// (team Slack, 2026-08).
 ///
-/// A plain fn, not a `const`, only because [`Zatoshis::into_u64`] (which `u64::from(MARGINAL_FEE)`
-/// goes through) isn't a `const fn` — this is still fixed/deterministic, just recomputed (cheaply)
-/// on every read instead of baked in at compile time.
+/// ZIP 2009 lowered the marginal fee from 5000 to 1000 zatoshi at a height both networks have
+/// passed, and only a wallet synced to the tip can migrate, so this takes the fee now in effect
+/// rather than asking the caller for a height.
 fn migration_dust_threshold_zatoshi() -> u64 {
-    u64::from(MARGINAL_FEE) * 2
+    u64::from(marginal_fee(
+        &Network::MainNetwork,
+        BlockHeight::from_u32(u32::MAX),
+    )) * 2
 }
 
 /// The per-run prepared-note cap for zodl's own in-process signer, well above the crate's
@@ -527,7 +529,7 @@ fn commit_or_reuse(
                 .transactions()
                 .iter()
                 .filter(|t| matches!(t.state(), MigrationTxState::AwaitingSignature))
-                .map(|t| (t.id(), t.pczt().clone()))
+                .filter_map(|t| Some((t.id(), t.pczt()?.to_vec())))
                 .collect();
             return Ok((state, unsigned));
         }
@@ -1265,7 +1267,8 @@ fn finalize_note_split(
     let fvk = {
         let backend = Backend::new(wallet, account, store_conn, *wallet.params())?;
         backend
-            .orchard_fvk()
+            .ufvk()
+            .orchard()
             .cloned()
             .ok_or_else(|| anyhow!("Account has no Orchard full viewing key"))?
     };
@@ -1293,7 +1296,10 @@ fn finalize_note_split(
         .iter()
         .find(|t| t.id() == id)
         .expect("just proved above");
-    let bytes = tx.pczt().to_vec();
+    let bytes = tx
+        .pczt()
+        .ok_or_else(|| anyhow!("Note-split transaction has not been built"))?
+        .to_vec();
     let extracted = pczt::roles::tx_extractor::TransactionExtractor::new(
         pczt::Pczt::parse(&bytes).map_err(|e| anyhow!("parse proven note-split pczt: {:?}", e))?,
     )
@@ -1352,7 +1358,8 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_MigrationRustBackend_
                     network,
                     target,
                     backend,
-                    usk.orchard(),
+                    usk.orchard()
+                        .ok_or_else(|| anyhow!("The spending key has no Orchard component"))?,
                     migration_plan,
                     rng,
                     ReplanThreshold::DEFAULT,
@@ -1653,7 +1660,7 @@ fn reconcile_invalidated(
         if !matches!(tx.state(), MigrationTxState::Proved) {
             continue;
         }
-        let Some(txid_bytes) = pczt_txid(tx.pczt()) else {
+        let Some(txid_bytes) = tx.pczt().and_then(pczt_txid) else {
             continue;
         };
         let txid = zcash_protocol::TxId::from_bytes(txid_bytes);
@@ -2047,7 +2054,8 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_MigrationRustBackend_
                     network,
                     target,
                     backend,
-                    usk.orchard(),
+                    usk.orchard()
+                        .ok_or_else(|| anyhow!("The spending key has no Orchard component"))?,
                     migration_plan,
                     rng,
                     ReplanThreshold::DEFAULT,
@@ -2380,7 +2388,8 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_MigrationRustBackend_
                 return Ok(0);
             }
             let fvk = backend
-                .orchard_fvk()
+                .ufvk()
+                .orchard()
                 .cloned()
                 .ok_or_else(|| anyhow!("Account has no Orchard full viewing key"))?;
             (state, fvk)
@@ -2613,7 +2622,9 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_MigrationRustBackend_
             DueTransferResult::Ready(tx) => {
                 // `Proved` carries the fully witnessed/anchored/proven PCZT bytes (installed by
                 // `finalizeReadyTransfersNative`'s `try_prove`) — extract the txid directly from them.
-                let bytes = tx.pczt();
+                let bytes = tx
+                    .pczt()
+                    .ok_or_else(|| anyhow!("Due transfer {:?} has not been built", tx.id()))?;
                 let extracted = pczt::roles::tx_extractor::TransactionExtractor::new(
                     pczt::Pczt::parse(bytes)
                         .map_err(|e| anyhow!("parse proven transfer pczt: {:?}", e))?,
@@ -3379,7 +3390,7 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_MigrationRustBackend_
     unwrap_exc_or(&mut env, res, ptr::null_mut())
 }
 
-/// A fixed protocol-level value (`2 * MARGINAL_FEE`), not derived from any wallet or account
+/// A fixed protocol-level value (`2 * marginal_fee`), not derived from any wallet or account
 /// state, so unlike every other export in this file this needs no `db_data`/`network_id`/account
 /// argument and can't fail or panic (no `catch_unwind` / `unwrap_exc_or` needed).
 #[unsafe(no_mangle)]
@@ -3393,14 +3404,14 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_MigrationRustBackend_
 }
 
 /// Kris Nuttycombe's per-note "is the leftover balance actually worth prompting to migrate"
-/// total (Zcash Foundation Slack, MOB-1750 follow-up, 2026-08): `sum(value - MARGINAL_FEE)` over
-/// every spendable Orchard note whose value exceeds `MARGINAL_FEE`. Notes at or below
-/// `MARGINAL_FEE` cost more to spend than they're worth, so summing net-of-fee value only across
+/// total (Zcash Foundation Slack, MOB-1750 follow-up, 2026-08): `sum(value - marginal_fee)` over
+/// every spendable Orchard note whose value exceeds `marginal_fee`. Notes at or below
+/// `marginal_fee` cost more to spend than they're worth, so summing net-of-fee value only across
 /// notes actually worth spending answers "how much would the user actually receive if they
 /// migrated everything right now" — replacing the raw aggregate Orchard balance the Kotlin call
 /// site compared against [`migration_dust_threshold_zatoshi`] before this.
 ///
-/// [`InputSource::select_unspent_notes`] already applies the `value > MARGINAL_FEE` filter at the
+/// [`InputSource::select_unspent_notes`] already applies the `value > marginal_fee` filter at the
 /// SQL layer (`zcash_client_sqlite::wallet::common::select_unspent_notes`), so every note this
 /// call sees already qualifies for the sum — no re-filtering needed here.
 ///
@@ -3410,8 +3421,8 @@ pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_MigrationRustBackend_
 /// actually move", so notes already locked by a prior "Lock balance" tap or an in-flight proposal
 /// correctly don't count toward it.
 ///
-/// The threshold this total is compared against (`migratable_total > 2 * MARGINAL_FEE`) is left
-/// to the caller: [`migration_dust_threshold_zatoshi`] already computes `2 * MARGINAL_FEE`, so no
+/// The threshold this total is compared against (`migratable_total > 2 * marginal_fee`) is left
+/// to the caller: [`migration_dust_threshold_zatoshi`] already computes `2 * marginal_fee`, so no
 /// separate threshold is needed here — only the total this compares.
 #[unsafe(no_mangle)]
 pub extern "C" fn Java_cash_z_ecc_android_sdk_internal_jni_MigrationRustBackend_migratableOrchardTotalNative<
@@ -4148,7 +4159,7 @@ mod live_wallet_signing_tests {
                 &network,
                 target,
                 &mut backend,
-                usk.orchard(),
+                usk.orchard().expect("the seed derives an Orchard key"),
                 &migration_plan,
                 &mut rng,
                 ReplanThreshold::DEFAULT,
@@ -4163,7 +4174,7 @@ mod live_wallet_signing_tests {
         let fvk = {
             let backend = Backend::new(&wallet, account, &mut store_conn, network)
                 .expect("account exists for migration store");
-            backend.orchard_fvk().cloned().expect("fvk")
+            backend.ufvk().orchard().cloned().expect("fvk")
         };
 
         let ids_and_kinds: Vec<(MigrationTransferId, MigrationTxKind)> = state
@@ -4323,11 +4334,18 @@ mod live_wallet_signing_tests {
         // signed-but-unproven PCZT, still missing its witness/anchor — the same shape
         // `storeSignedNoteSplitPcztNative` receives back from Kotlin after a real Keystone round
         // trip.
-        let ask = orchard::keys::SpendAuthorizingKey::from(usk.orchard());
+        let ask = orchard::keys::SpendAuthorizingKey::from(
+            usk.orchard().expect("the seed derives an Orchard key"),
+        );
         let unsigned_pczt =
             pczt::Pczt::parse(&unsigned_split_bytes).expect("parse unsigned split pczt");
-        let signed_pczt = zcash_pool_migration::build::sign_pczt(OsRng, unsigned_pczt, &ask)
-            .expect("sign split pczt out-of-process");
+        let signed_pczt = zcash_pool_migration::build::sign_pczt(
+            OsRng,
+            unsigned_pczt,
+            network.network_type(),
+            &ask,
+        )
+        .expect("sign split pczt out-of-process");
         let signed_bytes = signed_pczt
             .serialize()
             .expect("serialize signed split pczt");
@@ -5078,18 +5096,22 @@ mod next_due_transfer_tests {
         MigrationTransaction::from_parts(
             MigrationTransferId::new(id),
             MigrationTxKind::Transfer { crossing: 0 },
-            vec![0u8; 32], // dummy pczt
-            vec![],        // no deps
+            Some(zcash_pool_migration::engine::BuiltTransaction::from_parts(
+                vec![0u8; 32], // dummy pczt
+                zcash_protocol::TxId::from_bytes([id as u8; 32]),
+            )),
+            vec![], // no deps
             BlockHeight::from_u32(scheduled),
             BlockHeight::from_u32(expiry),
             Some(BlockHeight::from_u32(scheduled.saturating_sub(10))), // anchor_boundary
-            zcash_protocol::TxId::from_bytes([id as u8; 32]),
             state,
             None,
             None,
             vec![[id as u8; 32]],
             None,
+            None, // orchard_change
         )
+        .expect("the state is a built one")
     }
 
     fn preparation(
@@ -5101,18 +5123,22 @@ mod next_due_transfer_tests {
         MigrationTransaction::from_parts(
             MigrationTransferId::new(id),
             MigrationTxKind::Preparation { layer: 0, index: 0 },
-            vec![0u8; 32], // dummy pczt
-            vec![],        // no deps
+            Some(zcash_pool_migration::engine::BuiltTransaction::from_parts(
+                vec![0u8; 32], // dummy pczt
+                zcash_protocol::TxId::from_bytes([id as u8; 32]),
+            )),
+            vec![], // no deps
             BlockHeight::from_u32(scheduled),
             BlockHeight::from_u32(expiry),
             Some(BlockHeight::from_u32(scheduled.saturating_sub(10))), // anchor_boundary
-            zcash_protocol::TxId::from_bytes([id as u8; 32]),
             state,
             None,
             None,
             vec![[id as u8; 32]],
             None,
+            None, // orchard_change
         )
+        .expect("the state is a built one")
     }
 
     /// Drives the real, delegated `next_due_transfer_result` over a fresh in-memory store built
@@ -5196,18 +5222,22 @@ mod next_due_transfer_tests {
         let signed_tx = MigrationTransaction::from_parts(
             MigrationTransferId::new(1),
             MigrationTxKind::Transfer { crossing: 0 },
-            vec![0u8; 32], // dummy pczt
-            vec![],        // no deps
+            Some(zcash_pool_migration::engine::BuiltTransaction::from_parts(
+                vec![0u8; 32], // dummy pczt
+                zcash_protocol::TxId::from_bytes([1u8; 32]),
+            )),
+            vec![], // no deps
             BlockHeight::from_u32(scheduled),
             BlockHeight::from_u32(3000),
             Some(BlockHeight::from_u32(980)), // anchor_boundary: settled well ahead of `scheduled`
-            zcash_protocol::TxId::from_bytes([1u8; 32]),
             MigrationTxState::Signed,
             None,
             None,
             vec![[1u8; 32]],
             None,
-        );
+            None, // orchard_change
+        )
+        .expect("the state is a built one");
         let mut signed_state = make_state(MigrationStatus::InProgress, vec![signed_tx]);
         assert!(
             matches!(
@@ -5367,6 +5397,7 @@ mod next_due_transfer_tests {
 
     impl PoolMigrationRead for InMemoryStore {
         type Error = anyhow::Error;
+        type Crossing = OrchardToIronwood;
 
         fn get_migration(&self) -> Result<Option<MigrationState>, Self::Error> {
             Ok(Some(self.state.clone()))
@@ -5527,18 +5558,22 @@ mod next_due_transfer_delegation_tests {
         MigrationTransaction::from_parts(
             MigrationTransferId::new(id),
             MigrationTxKind::Transfer { crossing: 0 },
-            vec![0u8; 32], // dummy pczt
-            vec![],        // no deps
+            Some(zcash_pool_migration::engine::BuiltTransaction::from_parts(
+                vec![0u8; 32], // dummy pczt
+                zcash_protocol::TxId::from_bytes([id as u8; 32]),
+            )),
+            vec![], // no deps
             BlockHeight::from_u32(scheduled),
             BlockHeight::from_u32(expiry),
             Some(BlockHeight::from_u32(scheduled.saturating_sub(10))), // anchor_boundary
-            zcash_protocol::TxId::from_bytes([id as u8; 32]),
             MigrationTxState::Proved,
             None,
             Some(unsatisfiable),
             vec![[id as u8; 32]],
             None,
+            None, // orchard_change
         )
+        .expect("the state is a built one")
     }
 
     /// Drives the OLD hand-rolled filter (pre-delegation), preserved here only as the fixed
@@ -5866,18 +5901,22 @@ mod record_transfer_result_tests {
         MigrationTransaction::from_parts(
             MigrationTransferId::new(id),
             MigrationTxKind::Transfer { crossing: 0 },
-            vec![0u8; 32],
+            Some(zcash_pool_migration::engine::BuiltTransaction::from_parts(
+                vec![0u8; 32], // dummy pczt
+                zcash_protocol::TxId::from_bytes([id as u8; 32]),
+            )),
             vec![],
             BlockHeight::from_u32(scheduled),
             BlockHeight::from_u32(expiry),
             Some(BlockHeight::from_u32(scheduled.saturating_sub(10))),
-            zcash_protocol::TxId::from_bytes([id as u8; 32]),
             state,
             None,
             None,
             vec![[id as u8; 32]],
             None,
+            None, // orchard_change
         )
+        .expect("the state is a built one")
     }
 
     const ACCOUNT: &[u8] = &[1u8; 16];
@@ -6442,18 +6481,22 @@ mod late_dependency_anchor_tests {
         MigrationTransaction::from_parts(
             MigrationTransferId::new(id),
             MigrationTxKind::Preparation { layer: 0, index: 0 },
-            vec![0u8; 32],
+            Some(zcash_pool_migration::engine::BuiltTransaction::from_parts(
+                vec![0u8; 32], // dummy pczt
+                zcash_protocol::TxId::from_bytes([id as u8; 32]),
+            )),
             vec![],
             BlockHeight::from_u32(ANCHOR - 100),
             BlockHeight::from_u32(0), // never expires
             None,
-            zcash_protocol::TxId::from_bytes([id as u8; 32]), // preparation carries no drawn boundary
             state,
             None,
             None,
             vec![[id as u8; 32]],
             None,
+            None, // orchard_change
         )
+        .expect("the state is a built one")
     }
 
     /// A transfer with a drawn `anchor_boundary` that `depends_on` the given preparation ids.
@@ -6466,7 +6509,10 @@ mod late_dependency_anchor_tests {
         MigrationTransaction::from_parts(
             MigrationTransferId::new(id),
             MigrationTxKind::Transfer { crossing: 0 },
-            vec![0u8; 32],
+            Some(zcash_pool_migration::engine::BuiltTransaction::from_parts(
+                vec![0u8; 32], // dummy pczt
+                zcash_protocol::TxId::from_bytes([id as u8; 32]),
+            )),
             depends_on
                 .into_iter()
                 .map(MigrationTransferId::new)
@@ -6474,13 +6520,14 @@ mod late_dependency_anchor_tests {
             BlockHeight::from_u32(anchor + 50), // broadcast after the anchor settles
             BlockHeight::from_u32(0),           // never expires (isolate the anchor logic)
             Some(BlockHeight::from_u32(anchor)),
-            zcash_protocol::TxId::from_bytes([id as u8; 32]),
             state,
             None,
             None,
             vec![[id as u8; 32]],
             None,
+            None, // orchard_change
         )
+        .expect("the state is a built one")
     }
 
     pub(super) fn state_with(transactions: Vec<MigrationTransaction>) -> MigrationState {
@@ -6825,6 +6872,7 @@ struct NoOpPoolMigrationStore;
 #[cfg(test)]
 impl PoolMigrationRead for NoOpPoolMigrationStore {
     type Error = EngineError;
+    type Crossing = OrchardToIronwood;
 
     fn get_migration(&self) -> Result<Option<MigrationState>, Self::Error> {
         Ok(None)
@@ -7022,7 +7070,10 @@ mod state_machine_trace_tests {
                     MigrationTransaction::from_parts(
                         MigrationTransferId::new(s.id),
                         s.kind,
-                        vec![0u8; 32],
+                        Some(zcash_pool_migration::engine::BuiltTransaction::from_parts(
+                            vec![0u8; 32], // dummy pczt
+                            zcash_protocol::TxId::from_bytes([s.id as u8; 32]),
+                        )),
                         s.deps
                             .iter()
                             .map(|d| MigrationTransferId::new(*d))
@@ -7030,13 +7081,14 @@ mod state_machine_trace_tests {
                         BlockHeight::from_u32(s.scheduled),
                         BlockHeight::from_u32(EXPIRY),
                         s.boundary.map(BlockHeight::from_u32),
-                        zcash_protocol::TxId::from_bytes([s.id as u8; 32]),
                         *st,
                         None,   // lock_owner
                         None,   // unsatisfiable
                         vec![], // spend_nullifiers
                         None,   // broadcast_failure_at
+                        None,   // orchard_change
                     )
+                    .expect("the state is a built one")
                 })
                 .collect();
             let note_split = DenominationPlan::from_stored_parts(
@@ -7548,12 +7600,14 @@ mod state_machine_trace_tests {
         let unsatisfiable_transfer = MigrationTransaction::from_parts(
             MigrationTransferId::new(0),
             MigrationTxKind::Transfer { crossing: 0 },
-            vec![0u8; 32],
+            Some(zcash_pool_migration::engine::BuiltTransaction::from_parts(
+                vec![0u8; 32], // dummy pczt
+                zcash_protocol::TxId::from_bytes([9; 32]),
+            )),
             vec![], // depends_on
             BlockHeight::from_u32(1_000),
             BlockHeight::from_u32(EXPIRY),
             Some(BlockHeight::from_u32(1_000)),
-            zcash_protocol::TxId::from_bytes([9; 32]),
             MigrationTxState::Signed,
             None, // lock_owner
             Some((
@@ -7562,7 +7616,9 @@ mod state_machine_trace_tests {
             )),
             vec![], // spend_nullifiers
             None,   // broadcast_failure_at
-        );
+            None,   // orchard_change
+        )
+        .expect("the state is a built one");
 
         let mut state = MigrationState::from_parts(
             MigrationStatus::Committed,
@@ -8055,12 +8111,14 @@ mod wallet_rewind_tests {
         let tx = MigrationTransaction::from_parts(
             MigrationTransferId::new(1),
             MigrationTxKind::Transfer { crossing: 0 },
-            vec![0u8; 32], // dummy pczt — never proved/broadcast/read as PCZT bytes here
-            vec![],        // no dependencies
+            Some(zcash_pool_migration::engine::BuiltTransaction::from_parts(
+                vec![0u8; 32], // dummy pczt
+                txid,
+            )),
+            vec![], // no dependencies
             mined_height,
             mined_height + 100,
             Some(mined_height - 10), // anchor_boundary
-            txid,
             MigrationTxState::Mined {
                 txid,
                 height: mined_height,
@@ -8069,7 +8127,9 @@ mod wallet_rewind_tests {
             None,
             vec![[7u8; 32]],
             None,
-        );
+            None, // orchard_change
+        )
+        .expect("the state is a built one");
         MigrationState::from_parts(
             MigrationStatus::InProgress,
             note_split(),

@@ -24,6 +24,7 @@ use pczt::roles::signer::{Signer, SpendAuthSignature};
 use ur_registry::traits::RegistryItem;
 use ur_registry::zcash::zcash_batch_sig_result::ZcashBatchSigResult;
 use ur_registry::zcash::zcash_sign_batch::ZcashSignBatch;
+use zcash_protocol::consensus::{NetworkConstants, NetworkType};
 
 /// Annotates every not-yet-signed Orchard/Ironwood spend action in an IO-finalized migration
 /// PCZT with the account's ZIP 32 derivation path, so an external signer (Keystone) can derive
@@ -58,6 +59,7 @@ pub fn annotate_spend_zip32_derivation(
 
     let pczt = pczt::parse(pczt_bytes).map_err(|e| anyhow::anyhow!("parse pczt: {e:?}"))?;
     let updated = Updater::new(pczt)
+        .map_err(|e| anyhow::anyhow!("updater init: {e:?}"))?
         .update_orchard_with(|mut updater| {
             annotate_unsigned_actions(&mut updater, seed_fingerprint, &derivation_path)
         })
@@ -131,14 +133,14 @@ pub fn build_sign_batch_qr_parts(
         let parsed = pczt::parse(split).map_err(|e| anyhow::anyhow!("parse split pczt: {e:?}"))?;
         pczts.push(strip_preexisting_spend_auth_sigs(
             redact_pczt_for_batch_signer(&parsed),
-        ));
+        )?);
     }
     for bytes in transfer_unsigned {
         let parsed =
             pczt::parse(bytes).map_err(|e| anyhow::anyhow!("parse transfer pczt: {e:?}"))?;
         pczts.push(strip_preexisting_spend_auth_sigs(
             redact_pczt_for_batch_signer(&parsed),
-        ));
+        )?);
     }
 
     let request = BatchSignRequest::new(pczts);
@@ -179,17 +181,18 @@ pub fn build_sign_batch_qr_parts(
 /// batch containing any pre-existing signature outright, and the dummy's signature was never
 /// going to be sent to or used by the device anyway — [`apply_batch_signatures`] reconstructs the
 /// signed result from the caller's own retained, unredacted PCZT bytes, not from this wire copy.
-fn strip_preexisting_spend_auth_sigs(pczt: pczt::Pczt) -> pczt::Pczt {
+fn strip_preexisting_spend_auth_sigs(pczt: pczt::Pczt) -> anyhow::Result<pczt::Pczt> {
     use pczt::roles::redactor::Redactor;
 
-    Redactor::new(pczt)
+    Ok(Redactor::new(pczt)
+        .map_err(|e| anyhow::anyhow!("redactor init: {e:?}"))?
         .redact_orchard_with(|mut redactor| {
             redactor.redact_actions(|mut action| action.clear_spend_auth_sig());
         })
         .redact_ironwood_with(|mut redactor| {
             redactor.redact_actions(|mut action| action.clear_spend_auth_sig());
         })
-        .finish()
+        .finish())
 }
 
 /// In-flight multi-part `zcash-batch-sig-result` scan session. `None` means no session in
@@ -348,13 +351,28 @@ pub fn apply_batch_signatures(
     Ok((split_signed, transfers_signed))
 }
 
+/// The network whose keys sign `pczt`, from the coin type it records.
+///
+/// `Signer::new` distinguishes networks by coin type alone, so test and regtest PCZTs (which share
+/// one) both map to [`NetworkType::Test`]. Only the wallet's own migration PCZTs reach this, and
+/// they pay internal receivers, so there is no encoded user address whose network could differ.
+fn network_type_of(pczt: &pczt::Pczt) -> anyhow::Result<NetworkType> {
+    let coin_type = *pczt.global().coin_type();
+    [NetworkType::Main, NetworkType::Test]
+        .into_iter()
+        .find(|network| network.coin_type() == coin_type)
+        .ok_or_else(|| anyhow::anyhow!("unsupported PCZT coin type {coin_type}"))
+}
+
 fn apply_signatures_to_one(
     unsigned_bytes: &[u8],
     sigs: &[SpendAuthSignature],
 ) -> anyhow::Result<Vec<u8>> {
     let pczt =
         pczt::parse(unsigned_bytes).map_err(|e| anyhow::anyhow!("parse unsigned pczt: {e:?}"))?;
-    let mut signer = Signer::new(pczt).map_err(|e| anyhow::anyhow!("signer init: {e:?}"))?;
+    let network = network_type_of(&pczt)?;
+    let mut signer =
+        Signer::new(pczt, network).map_err(|e| anyhow::anyhow!("signer init: {e:?}"))?;
     for sig in sigs {
         signer
             .apply_orchard_spend_auth_signature(sig)
