@@ -73,7 +73,7 @@ class Nu7TestnetTest : ScopedTest() {
     }
 
     @Test
-    fun test1_serverIsOnNu7() =
+    fun test1_serverIsOnNu8() =
         runBlocking {
             val serverInfo =
                 LightWalletClient.new(appContext, ENDPOINT).let { client ->
@@ -92,9 +92,9 @@ class Nu7TestnetTest : ScopedTest() {
             )
 
             assertTrue("server must be testnet", serverInfo.matchingNetwork(ZcashNetwork.Testnet.networkName))
-            assertTrue("server tip $serverTip must be past NU7 activation", serverTip > NU7_ACTIVATION)
-            assertEquals(NU7_BRANCH_ID, serverInfo.consensusBranchId.toLong(HEX_RADIX))
-            assertEquals(ConsensusBranchId.NU7, serverBranch)
+            assertTrue("server tip $serverTip must be past NU8 activation", serverTip > NU8_ACTIVATION)
+            assertEquals(NU8_BRANCH_ID, serverInfo.consensusBranchId.toLong(HEX_RADIX))
+            assertEquals(ConsensusBranchId.NU8, serverBranch)
 
             // The SDK's own view of the consensus rules, independent of any server.
             val backend = branchOnlyBackend()
@@ -106,7 +106,8 @@ class Nu7TestnetTest : ScopedTest() {
                     "at $NU7_ACTIVATION=0x${sdkBranchAtActivation.hex()} at tip $serverTip=0x${sdkBranchAtTip.hex()}"
             )
             assertEquals(NU7_BRANCH_ID, sdkBranchAtActivation)
-            assertEquals(NU7_BRANCH_ID, sdkBranchAtTip)
+            assertEquals(NU7_BRANCH_ID, backend.getBranchIdForHeight(NU8_ACTIVATION - 1))
+            assertEquals(NU8_BRANCH_ID, sdkBranchAtTip)
             assertTrue("pre-activation height must not be NU7", sdkBranchBeforeActivation != NU7_BRANCH_ID)
 
             val synchronizer = synchronizer()
@@ -261,6 +262,8 @@ class Nu7TestnetTest : ScopedTest() {
         private const val TAG = "NU7TEST"
         private const val NU7_ACTIVATION = 4_465_026L
         private const val NU7_BRANCH_ID = 0x7719_0AD9L
+        private const val NU8_ACTIVATION = 4_726_000L
+        private const val NU8_BRANCH_ID = 0x42E1_3092L
         private const val NU7_EXPIRY_DELTA = 120
 
         // The builder targets the block after the chain tip, so expiry lands at tip + 121.

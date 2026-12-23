@@ -125,6 +125,20 @@ class BranchIdTest internal constructor(
                     "77190ad9",
                     mainnetBackend
                 ),
+                arrayOf(
+                    "NU7",
+                    BlockHeight.new(3_685_000L) - 1,
+                    1998129881L,
+                    "77190ad9",
+                    mainnetBackend
+                ),
+                arrayOf(
+                    "NU8",
+                    BlockHeight.new(3_685_000L),
+                    1122054290L,
+                    "42e13092",
+                    mainnetBackend
+                ),
                 // Testnet Cases
                 arrayOf(
                     "Sapling",
@@ -166,6 +180,20 @@ class BranchIdTest internal constructor(
                     ZcashNetwork.Testnet.nu7ActivationHeight!!,
                     1998129881L,
                     "77190ad9",
+                    testnetBackend
+                ),
+                arrayOf(
+                    "NU7",
+                    BlockHeight.new(4_726_000L) - 1,
+                    1998129881L,
+                    "77190ad9",
+                    testnetBackend
+                ),
+                arrayOf(
+                    "NU8",
+                    BlockHeight.new(4_726_000L),
+                    1122054290L,
+                    "42e13092",
                     testnetBackend
                 )
             )

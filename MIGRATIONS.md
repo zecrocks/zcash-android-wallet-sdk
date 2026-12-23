@@ -5,8 +5,9 @@ Note: Going forward, migrations will be incorporated into the CHANGELOG.md.
 
 Migration to Version 5.0.0 from 4.0.x
 ---------------------------------
-5.0.0 is the first release maintained by Zec.rocks and the first with NU7 support. Upgrade
-before NU7 activates (mainnet height 3543405); see `CHANGELOG.md` for the full list.
+5.0.0 is the first release maintained by Zec.rocks and the first with NU7 and NU8 support. Both
+are active on mainnet (NU7 from height 3543405, NU8 from 3685000), and earlier versions create
+transactions that the network rejects; see `CHANGELOG.md` for the full list.
 
 1. **Maven group.** Change every SDK dependency from `cash.z.ecc.android` to
    `rocks.zec.android`, keeping the artifact id:
@@ -23,7 +24,7 @@ before NU7 activates (mainnet height 3543405); see `CHANGELOG.md` for the full l
    `kotlin-bip39`, keep their own coordinates.
 2. **Shielded voting.** `VotingSdk`, the `cash.z.ecc.android.sdk.model.voting` models,
    `VotingRustBackend` and `Synchronizer.getWalletDbPathForVoting()` are removed until a
-   `zcash_voting` release compatible with NU7 exists. Remove or feature-flag voting code paths.
+   `zcash_voting` release compatible with NU8 exists. Remove or feature-flag voting code paths.
    Test fakes implementing `Synchronizer` must drop their `getWalletDbPathForVoting()` override.
 3. **Block time.** NU7 lowers the target block spacing from 75 s to 25 s. Replace
    `ZcashSdk.BLOCK_INTERVAL_MILLIS` with `ZcashSdk.blockIntervalMillis(network, height)`, and
@@ -34,8 +35,14 @@ before NU7 activates (mainnet height 3543405); see `CHANGELOG.md` for the full l
    rather than 40 (the same ~50 minutes). Replace `ZcashSdk.EXPIRY_OFFSET`, which never matched
    the applied expiry, with `ZcashSdk.defaultTxExpiryDelta(network, targetHeight)`, or better,
    read the transaction's own expiry height.
-5. **Consensus branches.** `ConsensusBranchId` gains `NU5` through `NU7`; exhaustive `when`
+5. **Consensus branches.** `ConsensusBranchId` gains `NU5` through `NU8`; exhaustive `when`
    expressions over it need the new cases.
+6. **Sapling recipients.** NU8 forbids adding value to the Sapling pool (ZIP 219). A payment to
+   an address whose only usable receiver is Sapling can be created only when the wallet's own
+   Sapling notes cover it; otherwise the proposal succeeds and creating the transaction fails.
+   Handle that failure by asking the recipient for a current unified address.
+7. **Fees.** The minimum ZIP 317 fee is now 2000 zatoshi instead of 10000 (ZIP 2009). Read the fee
+   from the proposal; the deprecated `ZcashSdk.MINERS_FEE` still holds 10000.
 
 Migration to Version 1.11
 ---------------------------------
